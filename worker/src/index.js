@@ -324,10 +324,11 @@ async function withRapidFallback(env, apifyFn, rapidFn) {
   }
 }
 
-// Molda o item da Techssss no mesmo formato que o resto do código espera do scraper do Apify.
+// Molda o item da Techssss com os MESMOS nomes de campo que a página do item (index.html) lê.
 function rapidItemRecord(it) {
   const s = it.seller && typeof it.seller === "object" ? it.seller : {};
   const images = Array.isArray(it.images) && it.images.length ? it.images : (it.main_image_url ? [it.main_image_url] : []);
+  const regDays = Number(s.reg_days);
   return {
     itemId: it.item_id != null ? String(it.item_id) : null,
     title: it.title || null,
@@ -338,16 +339,37 @@ function rapidItemRecord(it) {
     city: it.city || null,
     freeShipping: it.free_shipping === true,
     wantCount: it.want_count != null ? it.want_count : null,
-    browseCount: it.browse_count != null ? it.browse_count : null,
+    viewCount: it.browse_count != null ? it.browse_count : null,
     collectCount: it.collect_count != null ? it.collect_count : null,
     sellerId: s.seller_id != null ? String(s.seller_id) : null,
-    sellerName: s.nickname_masked || null,
+    sellerNick: s.nickname_masked || null,
     sellerZhimaCredit: s.credit_level || null,
-    sellerReplyTime: s.avg_reply_minutes != null ? `${s.avg_reply_minutes} min` : null,
-    sellerGoodRate: s.good_rate || null,
-    sellerTotalSold: s.total_sold != null ? s.total_sold : null,
-    sellerRegDays: s.reg_days != null ? s.reg_days : null,
+    sellerGoodReviewRate: s.good_rate || null,
+    sellerSoldCount: s.total_sold != null ? s.total_sold : null,
+    sellerReplyRate24h: s.reply_ratio_24h || null,
+    // a API dá "dias de cadastro"; a página espera a data de entrada no Xianyu
+    sellerSince: Number.isFinite(regDays) && regDays > 0
+      ? new Date(Date.now() - regDays * 86400000).toISOString().slice(0, 10) : null,
   };
+}
+
+// "Level 4 (Zhima Verified)" -> "Nível 4 (Zhima verificado)"
+function rapidCreditPt(s) {
+  if (!s) return null;
+  return String(s).replace(/Level\s*(\d+)/i, "Nível $1").replace(/Zhima Verified/i, "Zhima verificado");
+}
+
+// Palavras da busca, separando chinês de letras/números ("富士X100V" -> ["富士", "x100v"]).
+function rapidTokens(q) {
+  const parts = String(q || "").toLowerCase().match(/[㐀-鿿豈-﫿]+|[a-z0-9]+/g) || [];
+  return [...new Set(parts.filter((t) => t.length >= 2 && !/^\d+$/.test(t)))];
+}
+
+// O título precisa conter pelo menos metade das palavras da busca.
+function rapidMatches(title, tokens) {
+  if (!tokens.length) return true;
+  const t = String(title || "").toLowerCase();
+  return tokens.filter((k) => t.includes(k)).length >= Math.ceil(tokens.length / 2);
 }
 
 // Detalhe do item pela Techssss (sem modelos/variantes nem specs). Mesmo formato de getItem.
@@ -356,8 +378,7 @@ async function getItemRapid(env, id) {
   const it = d.item && typeof d.item === "object" ? d.item : null;
   if (!it || !(it.title || it.item_id)) return { ok: false, error: "not_found_or_blocked", detail: null };
   const item = rapidItemRecord(it);
-  const base = [item.title, item.description, item.city, item.sellerZhimaCredit];
-  const tr = await translateMany(env, base);
+  const tr = await translateMany(env, [item.title, item.description, item.city]);
   return {
     ok: true,
     fetchedAt: new Date().toISOString(),
@@ -371,8 +392,8 @@ async function getItemRapid(env, id) {
       description: tr[1],
       sellerLastSeen: null,
       location: tr[2],
-      sellerCredit: tr[3],
-      sellerReplyTime: item.sellerReplyTime,
+      sellerCredit: rapidCreditPt(item.sellerZhimaCredit),
+      sellerReplyTime: null,
       condition: null,
       specs: null,
     },
@@ -386,7 +407,7 @@ function rapidSearchItem(r) {
     id: r.item_id != null ? String(r.item_id) : null,
     title: shortTitle(r.title),
     price: r.price_cny != null ? r.price_cny : null,
-    sellerCredit: s.credit_level || null,
+    sellerCredit: rapidCreditPt(s.credit_level),
     originalPrice: r.original_price_cny != null ? r.original_price_cny : null,
     pic: (Array.isArray(r.images) && r.images[0]) || r.main_image_url || null,
     area: r.city || null,
@@ -401,30 +422,36 @@ function rapidSearchItem(r) {
 }
 
 // Busca pela Techssss. Mesmo formato de getSearch.
+// Ela mistura posts da comunidade (artigos, sem preço) e anúncios de categoria vizinha
+// (ex.: celulares numa busca de Switch). Só ficam anúncios com preço cujo título bate com a busca;
+// se não sobrar nenhum, devolve um erro claro em vez de mostrar resultado errado.
 async function getSearchRapid(env, search) {
   const zh = await toChineseQuery(env, search.q);
-  const params = { q: zh, limit: search.limit, page: 1, enrich: 0 };
+  const params = { q: zh, limit: 30, page: 1, enrich: 0 }; // é 1 requisição de qualquer jeito: pede o máximo
   if (RAPID_SORT[search.sort]) params.sort = RAPID_SORT[search.sort];
   if (search.min != null) params.min_price = search.min;
   if (search.max != null) params.max_price = search.max;
   const d = await rapidFetch(env, "/api/v1/goofish/search", params);
-  const rows = Array.isArray(d.items) ? d.items : [];
+  const tokens = rapidTokens(zh);
+  const rows = (Array.isArray(d.items) ? d.items : []).filter((r) => r && typeof r === "object"
+    && r.match_source !== "community_keyword_search"
+    && r.price_cny != null
+    && rapidMatches(r.title, tokens));
   const seen = new Set();
-  const items = rows.filter((r) => r && typeof r === "object").map(rapidSearchItem)
+  const items = rows.map(rapidSearchItem)
     .filter((it) => it.id && it.title && !seen.has(it.id) && seen.add(it.id))
     .slice(0, search.limit);
+  if (!items.length) throw new ApifyError("fallback_search_empty", 502, "Reserve provider found no matching listings");
   const n = items.length;
   const tr = await translateMany(env, [...items.map((it) => it.title), ...items.map((it) => it.area), ...items.map((it) => it.condition)]);
-  const out = {
+  return {
     ok: true,
     fetchedAt: new Date().toISOString(),
     source: "rapidapi",
     query: { q: search.q, zh, sort: search.sort, min: search.min, max: search.max, limit: search.limit },
-    hasMore: search.limit < SEARCH_ITEMS_MORE && items.length >= search.limit,
+    hasMore: false, // no modo reserva não pagina, pra não gastar a cota grátis
     items: items.map((it, k) => ({ ...it, pt: { title: tr[k], area: tr[n + k], condition: tr[2 * n + k] } })),
   };
-  if (!n) out.note = d.note || null;
-  return out;
 }
 
 // ---------------------------------------------------------------- item

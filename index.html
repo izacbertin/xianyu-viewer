@@ -228,7 +228,8 @@
 
   // ---------- helpers ----------
   function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];}); }
-  function img(u){ if(!u) return ""; u=String(u); return u.indexOf("//")===0 ? "https:"+u : u; }
+  // Sempre https: o site é https e o navegador pode bloquear foto http ("conteúdo misto").
+  function img(u){ if(!u) return ""; u=String(u); return u.indexOf("//")===0 ? "https:"+u : u.replace(/^http:\/\//i, "https://"); }
   // Alibaba's CDN resizes on the fly: "<url>_300x300.jpg". Full size is kept for the lightbox.
   function thumb(u, size){
     u = img(u);
@@ -355,6 +356,10 @@
     not_found_or_blocked: "Não consegui trazer esse conteúdo agora. O Goofish pode estar bloqueando consultas neste horário, ou o anúncio saiu do ar. Tente de novo daqui a pouco.",
     timeout: "A consulta demorou demais. Tente de novo em instantes.",
     apify_credit: "O limite de consultas do mês foi atingido. Tente novamente mais tarde.",
+    rapid_quota: "O limite grátis do mês acabou, inclusive o da fonte reserva. Volta a funcionar no começo do próximo mês.",
+    rapid_auth: "O serviço está temporariamente indisponível.",
+    rapid_error: "Não consegui trazer esse conteúdo agora (fonte reserva). Tente de novo daqui a pouco.",
+    fallback_search_empty: "O buscador principal atingiu o limite do mês e a fonte reserva não achou anúncios para essa busca. Dica: colar o link de um anúncio do Goofish continua funcionando.",
     apify_auth: "O serviço está temporariamente indisponível.",
     server_not_configured: "O serviço está temporariamente indisponível.",
     bad_id: "Não reconheci esse link. Cole o link de um anúncio (goofish.com/item?id=…) ou de um vendedor (goofish.com/personal?userId=…).",
@@ -451,6 +456,7 @@
         '</div>'+
         '<div>'+
           (!av.active ? '<div class="soldban">🔴 <b>'+esc(av.statusPt||"Indisponível no Xianyu")+'</b><span>Este anúncio não está mais à venda no Xianyu'+(av.statusZh?' (status: '+esc(av.statusZh)+')':'')+'. Pode ser um produto que você já comprou.</span></div>' : '')+
+          (d.source==="rapidapi" ? '<div class="hint" style="margin:0 0 10px">⚡ <b>Modo reserva:</b> o limite do mês do serviço principal acabou, então este anúncio veio de uma fonte alternativa. Nesse modo <b>não aparecem os modelos/variantes</b> (com preços diferentes) nem as características — se o anúncio tiver vários modelos, confira no Goofish antes de comprar.</div>' : '')+
           '<div class="price"'+(!av.active?' style="opacity:.55"':'')+'><span class="cur">¥</span><span class="val">'+esc(it.price!=null?it.price:"—")+'</span>'+
             (Number(it.originalPrice) > Number(it.price) ? '<s class="orig">¥'+esc(it.originalPrice)+'</s>' : '')+
             (pt.condition ? '<span class="pill">'+esc(pt.condition)+'</span>' : '')+
@@ -724,6 +730,7 @@
     $result.innerHTML =
       '<div class="shead">'+(items.length ? items.length+' anúncios para “'+esc(query.q||q.q)+'”' : 'Nenhum anúncio para “'+esc(query.q||q.q)+'”')+'</div>'+
       (usedZh?'<div class="hint" style="margin:0 2px">Pesquisado no Xianyu como <b>'+esc(query.zh)+'</b></div>':'')+
+      (d.source==="rapidapi"?'<div class="hint" style="margin:4px 2px 0">⚡ <b>Modo reserva:</b> resultados de uma fonte alternativa (o limite do mês do buscador principal acabou). Pode trazer menos anúncios que o normal.</div>':'')+
       '<form class="controls" id="sform">'+
         '<label>Ordenar <select id="ssort">'+
           [["relevance","Mais relevantes"],["newest","Mais recentes"],["price_asc","Menor preço"],["price_desc","Maior preço"]].map(function(o){
