@@ -16,6 +16,12 @@ const DETAIL_ACTOR = "zen-studio/goofish-xianyu-item-detail-scraper"; // traz o 
 const SELLER_ACTOR = "zen-studio/goofish-xianyu-seller-scraper";
 const PHOTO_REVIEW_ACTOR = "unitbytes/goofish-scraper";
 
+// Provedor de reserva (RapidAPI / Techssss "Goofish Xianyu China API"): entra quando o Apify
+// fica sem crédito. Cota grátis própria (100 req/mês), independente do Apify. Precisa do
+// secret RAPIDAPI_KEY; sem ele o fallback fica desligado e nada muda.
+const RAPID_HOST = "goofish-xianyu-china-api.p.rapidapi.com";
+const RAPID_SORT = { relevance: "relevance", price_asc: "price_asc", price_desc: "price_desc" }; // "newest" cai no padrão
+
 const LLM_MODEL = "@cf/google/gemma-4-26b-a4b-it";
 const FALLBACK_MODEL = "@cf/meta/m2m100-1.2b";
 
@@ -147,7 +153,7 @@ export default {
     }
 
     if (url.pathname === "/api/health") {
-      const out = { ok: true, apifyToken: Boolean(env.APIFY_TOKEN), ai: Boolean(env.AI) };
+      const out = { ok: true, apifyToken: Boolean(env.APIFY_TOKEN), ai: Boolean(env.AI), rapidApi: Boolean(env.RAPIDAPI_KEY) };
       if (url.searchParams.get("diag")) {
         // Translates one fixed sentence so the model can be checked without spending Apify credit.
         const t0 = Date.now();
@@ -185,10 +191,10 @@ export default {
 
     let result;
     try {
-      result = route === "item" ? await getItem(env, id)
+      result = route === "item" ? await withRapidFallback(env, () => getItem(env, id), () => getItemRapid(env, id))
         : route === "seller" ? await getSeller(env, id)
         : route === "seller-photos" ? await getSellerPhotos(env, id)
-        : await getSearch(env, search, url.searchParams.get("debug") === "1");
+        : await withRapidFallback(env, () => getSearch(env, search, url.searchParams.get("debug") === "1"), () => getSearchRapid(env, search));
     } catch (err) {
       const e = err instanceof ApifyError ? err : null;
       return json({ ok: false, error: e ? e.code : "internal_error", detail: String(err && err.message || err).slice(0, 300) }, e ? e.status : 500);
@@ -285,6 +291,140 @@ async function runActor(env, actor, input) {
   if (!r.ok) throw new ApifyError("apify_error", 502, `Apify ${r.status}: ${(await r.text()).slice(0, 200)}`);
   const data = await r.json();
   return Array.isArray(data) ? data : [data];
+}
+
+// ---------------------------------------------------------------- fallback (Techssss / RapidAPI)
+
+// Chama a API de reserva no RapidAPI. Os erros viram ApifyError para reaproveitar o tratamento.
+async function rapidFetch(env, path, params) {
+  const clean = Object.fromEntries(
+    Object.entries(params).filter(([, v]) => v != null && v !== "").map(([k, v]) => [k, String(v)])
+  );
+  const qs = new URLSearchParams(clean).toString();
+  const r = await fetch(`https://${RAPID_HOST}${path}?${qs}`, {
+    headers: { "x-rapidapi-host": RAPID_HOST, "x-rapidapi-key": env.RAPIDAPI_KEY },
+  });
+  if (r.status === 401 || r.status === 403) throw new ApifyError("rapid_auth", 502, "RapidAPI key rejected");
+  if (r.status === 429) throw new ApifyError("rapid_quota", 502, "RapidAPI free quota exhausted");
+  if (!r.ok) throw new ApifyError("rapid_error", 502, `RapidAPI ${r.status}: ${(await r.text()).slice(0, 160)}`);
+  const d = await r.json();
+  if (!d || d.ok === false) throw new ApifyError("rapid_error", 502, "RapidAPI returned an error");
+  return d;
+}
+
+// Roda a função do Apify; se faltar crédito e houver chave do RapidAPI, repete no provedor de reserva.
+async function withRapidFallback(env, apifyFn, rapidFn) {
+  try {
+    return await apifyFn();
+  } catch (err) {
+    if (err instanceof ApifyError && err.code === "apify_credit" && env.RAPIDAPI_KEY) {
+      return await rapidFn();
+    }
+    throw err;
+  }
+}
+
+// Molda o item da Techssss no mesmo formato que o resto do código espera do scraper do Apify.
+function rapidItemRecord(it) {
+  const s = it.seller && typeof it.seller === "object" ? it.seller : {};
+  const images = Array.isArray(it.images) && it.images.length ? it.images : (it.main_image_url ? [it.main_image_url] : []);
+  return {
+    itemId: it.item_id != null ? String(it.item_id) : null,
+    title: it.title || null,
+    description: it.description || null,
+    price: it.price_cny != null ? it.price_cny : null,
+    originalPrice: it.original_price_cny != null ? it.original_price_cny : null,
+    images,
+    city: it.city || null,
+    freeShipping: it.free_shipping === true,
+    wantCount: it.want_count != null ? it.want_count : null,
+    browseCount: it.browse_count != null ? it.browse_count : null,
+    collectCount: it.collect_count != null ? it.collect_count : null,
+    sellerId: s.seller_id != null ? String(s.seller_id) : null,
+    sellerName: s.nickname_masked || null,
+    sellerZhimaCredit: s.credit_level || null,
+    sellerReplyTime: s.avg_reply_minutes != null ? `${s.avg_reply_minutes} min` : null,
+    sellerGoodRate: s.good_rate || null,
+    sellerTotalSold: s.total_sold != null ? s.total_sold : null,
+    sellerRegDays: s.reg_days != null ? s.reg_days : null,
+  };
+}
+
+// Detalhe do item pela Techssss (sem modelos/variantes nem specs). Mesmo formato de getItem.
+async function getItemRapid(env, id) {
+  const d = await rapidFetch(env, "/api/v1/goofish/item-detail", { item_id: id });
+  const it = d.item && typeof d.item === "object" ? d.item : null;
+  if (!it || !(it.title || it.item_id)) return { ok: false, error: "not_found_or_blocked", detail: null };
+  const item = rapidItemRecord(it);
+  const base = [item.title, item.description, item.city, item.sellerZhimaCredit];
+  const tr = await translateMany(env, base);
+  return {
+    ok: true,
+    fetchedAt: new Date().toISOString(),
+    source: "rapidapi",
+    item,
+    availability: itemAvailability(item),
+    variants: null,
+    priceRange: null,
+    pt: {
+      title: tr[0],
+      description: tr[1],
+      sellerLastSeen: null,
+      location: tr[2],
+      sellerCredit: tr[3],
+      sellerReplyTime: item.sellerReplyTime,
+      condition: null,
+      specs: null,
+    },
+  };
+}
+
+// Molda um item da busca da Techssss no formato de normalizeSearchItem.
+function rapidSearchItem(r) {
+  const s = r.seller && typeof r.seller === "object" ? r.seller : {};
+  return {
+    id: r.item_id != null ? String(r.item_id) : null,
+    title: shortTitle(r.title),
+    price: r.price_cny != null ? r.price_cny : null,
+    sellerCredit: s.credit_level || null,
+    originalPrice: r.original_price_cny != null ? r.original_price_cny : null,
+    pic: (Array.isArray(r.images) && r.images[0]) || r.main_image_url || null,
+    area: r.city || null,
+    wantCount: r.want_count != null ? r.want_count : null,
+    sellerName: s.nickname_masked || null,
+    sellerId: s.seller_id != null ? String(s.seller_id) : null,
+    condition: null,
+    freeShipping: r.free_shipping === true,
+    postedAt: null,
+    soldOut: false,
+  };
+}
+
+// Busca pela Techssss. Mesmo formato de getSearch.
+async function getSearchRapid(env, search) {
+  const zh = await toChineseQuery(env, search.q);
+  const params = { q: zh, limit: search.limit, page: 1, enrich: 0 };
+  if (RAPID_SORT[search.sort]) params.sort = RAPID_SORT[search.sort];
+  if (search.min != null) params.min_price = search.min;
+  if (search.max != null) params.max_price = search.max;
+  const d = await rapidFetch(env, "/api/v1/goofish/search", params);
+  const rows = Array.isArray(d.items) ? d.items : [];
+  const seen = new Set();
+  const items = rows.filter((r) => r && typeof r === "object").map(rapidSearchItem)
+    .filter((it) => it.id && it.title && !seen.has(it.id) && seen.add(it.id))
+    .slice(0, search.limit);
+  const n = items.length;
+  const tr = await translateMany(env, [...items.map((it) => it.title), ...items.map((it) => it.area), ...items.map((it) => it.condition)]);
+  const out = {
+    ok: true,
+    fetchedAt: new Date().toISOString(),
+    source: "rapidapi",
+    query: { q: search.q, zh, sort: search.sort, min: search.min, max: search.max, limit: search.limit },
+    hasMore: search.limit < SEARCH_ITEMS_MORE && items.length >= search.limit,
+    items: items.map((it, k) => ({ ...it, pt: { title: tr[k], area: tr[n + k], condition: tr[2 * n + k] } })),
+  };
+  if (!n) out.note = d.note || null;
+  return out;
 }
 
 // ---------------------------------------------------------------- item
